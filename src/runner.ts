@@ -2,9 +2,17 @@ import path from "node:path";
 import fs from "node:fs";
 import type { LarkChannel, NormalizedMessage, MarkdownStreamController } from "@larksuiteoapi/node-sdk";
 import { RpcClient } from "./rpc-client.ts";
-import { chatDir, log, logErr, truncate } from "./util.ts";
+import { chatDir, log, logErr } from "./util.ts";
 import type { Config } from "./config.ts";
 import { handleBotCommand } from "./commands.ts";
+import {
+  buildErrorCard,
+  buildToolCard,
+  formatArgsBlock,
+  inferArgsLang,
+  inferResultLang,
+  MAX_INLINE_OUTPUT,
+} from "./feishu-render.ts";
 
 interface RunnerDeps {
   config: Config;
@@ -28,7 +36,7 @@ export class ChatRunner {
   /** Currently active assistant-text stream, keyed by message contentIndex. */
   private activeText: ActiveStream | null = null;
   /** Tool call start messages (ids), so on end we can post results. */
-  private toolStarts = new Map<string, { name: string; args: unknown }>();
+  private toolStarts = new Map<string, { name: string; args: unknown; messageIdPromise: Promise<string | undefined> }>();
   /** rootId per inbound message, used to thread replies back. */
   private replyTo: string | undefined;
   /** Whether agent is actively streaming (used to pick prompt vs steer). */
@@ -211,21 +219,130 @@ export class ChatRunner {
     }
   }
 
-  private handleToolStart(e: any) {
-    this.toolStarts.set(e.toolCallId, { name: e.toolName, args: e.args });
-    const header = formatToolHeader(e.toolName, e.args);
-    this.sendText(header);
+  private async handleToolStart(e: any) {
+    const argsBlock = formatArgsBlock(e.toolName, e.args);
+    const argsLang = argsBlock?.lang ?? inferArgsLang(e.toolName, e.args);
+    const argsBody = argsBlock?.body ?? "";
+    const card = buildToolCard({
+      name: e.toolName,
+      argsLang,
+      argsBody,
+      status: "running",
+    });
+    const messageIdPromise = this.deps.channel
+      .send(this.deps.chatId, { card }, this.replyTo ? { replyTo: this.replyTo } : undefined)
+      .then((r) => r?.messageId)
+      .catch((err) => {
+        logErr("send tool card failed", err);
+        return undefined;
+      });
+    this.toolStarts.set(e.toolCallId, { name: e.toolName, args: e.args, messageIdPromise });
+    // Surface failures to the log only; don't await here — the RPC event
+    // dispatch is sync and we want the next event handled promptly.
+    void messageIdPromise;
   }
 
-  private handleToolEnd(e: any) {
+  private async handleToolEnd(e: any) {
     const start = this.toolStarts.get(e.toolCallId);
     this.toolStarts.delete(e.toolCallId);
-    const txt = extractText(e.result);
-    if (!txt && !e.isError) return;
-    const prefix = e.isError ? "❌" : "✅";
     const name = start?.name || e.toolName;
-    const body = truncate(txt || "(no output)", 1500);
-    this.sendText(`${prefix} ${name}\n\`\`\`\n${body}\n\`\`\``);
+    const args = start?.args ?? {};
+    const messageId = start ? await start.messageIdPromise : undefined;
+    const txt = extractText(e.result);
+    if (!txt && !e.isError) {
+      // No output at all — still flip the card to ✅ so the user sees completion.
+      await this.finalizeToolCard(messageId, { name, args, status: "ok", body: "" });
+      return;
+    }
+
+    const fullLen = txt.length;
+    const status = e.isError ? "error" : "ok";
+    const argsBlock = formatArgsBlock(name, args);
+    const argsLang = argsBlock?.lang ?? inferArgsLang(name, args);
+    const argsBody = argsBlock?.body ?? "";
+    const resultLang = inferResultLang(name, args);
+
+    let body = txt || "(no output)";
+    let fileNote: string | undefined;
+    let fileToAttach: { name: string; buf: Buffer } | undefined;
+    if (body.length > MAX_INLINE_OUTPUT) {
+      const preview = body.slice(0, MAX_INLINE_OUTPUT);
+      const fileName = `tool-${name}-${e.toolCallId.slice(-6)}.txt`;
+      fileToAttach = { name: fileName, buf: Buffer.from(body, "utf8") };
+      fileNote = `output truncated (${fullLen} chars total) — see attached file ${fileName}`;
+      body = preview;
+    }
+
+    const card = buildToolCard({
+      name,
+      argsLang,
+      argsBody,
+      status,
+      resultLang,
+      resultBody: body,
+      resultFileNote: fileNote,
+      resultFullLen: fullLen,
+    });
+
+    if (messageId) {
+      try {
+        await this.deps.channel.updateCard(messageId, card);
+      } catch (err) {
+        logErr("updateCard failed", err);
+        await this.safeSendCard(card);
+      }
+    } else {
+      await this.safeSendCard(card);
+    }
+
+    if (fileToAttach) {
+      try {
+        await this.deps.channel.send(
+          this.deps.chatId,
+          { file: { source: fileToAttach.buf, fileName: fileToAttach.name } },
+          messageId ? { replyTo: messageId } : this.replyTo ? { replyTo: this.replyTo } : undefined,
+        );
+      } catch (err) {
+        logErr("send tool output file failed", err);
+      }
+    }
+  }
+
+  private async finalizeToolCard(
+    messageId: string | undefined,
+    opts: { name: string; args: any; status: "ok" | "error"; body: string },
+  ) {
+    const argsBlock = formatArgsBlock(opts.name, opts.args);
+    const card = buildToolCard({
+      name: opts.name,
+      argsLang: argsBlock?.lang ?? inferArgsLang(opts.name, opts.args),
+      argsBody: argsBlock?.body ?? "",
+      status: opts.status,
+      resultLang: inferResultLang(opts.name, opts.args),
+      resultBody: opts.body,
+      resultFullLen: opts.body.length,
+    });
+    if (messageId) {
+      try {
+        await this.deps.channel.updateCard(messageId, card);
+        return;
+      } catch (err) {
+        logErr("updateCard failed", err);
+      }
+    }
+    await this.safeSendCard(card);
+  }
+
+  private async safeSendCard(card: object) {
+    try {
+      await this.deps.channel.send(
+        this.deps.chatId,
+        { card },
+        this.replyTo ? { replyTo: this.replyTo } : undefined,
+      );
+    } catch (err) {
+      logErr("send card failed", err);
+    }
   }
 
   private handleExtensionUI(e: any) {
@@ -253,7 +370,15 @@ export class ChatRunner {
     return this.sendText(text);
   }
   async sendError(text: string) {
-    return this.sendText(`⚠️ ${text}`);
+    try {
+      await this.deps.channel.send(
+        this.deps.chatId,
+        { card: buildErrorCard(text) },
+        this.replyTo ? { replyTo: this.replyTo } : undefined,
+      );
+    } catch (e) {
+      logErr("sendError failed", e);
+    }
   }
 
   // --- bot-command surface (used by commands.ts) ---
@@ -393,28 +518,6 @@ class ActiveStream {
     this.waiter = null;
     if (w) w();
   }
-}
-
-function formatToolHeader(name: string, args: unknown): string {
-  if (name === "bash" && args && typeof args === "object" && "command" in (args as any)) {
-    return `🔧 bash\n\`\`\`bash\n${truncate(String((args as any).command), 1000)}\n\`\`\``;
-  }
-  if (name === "read" && args && typeof args === "object" && "path" in (args as any)) {
-    return `🔧 read \`${(args as any).path}\``;
-  }
-  if (name === "write" && args && typeof args === "object" && "path" in (args as any)) {
-    return `🔧 write \`${(args as any).path}\``;
-  }
-  if (name === "edit" && args && typeof args === "object" && "path" in (args as any)) {
-    return `🔧 edit \`${(args as any).path}\``;
-  }
-  let argStr = "";
-  try {
-    argStr = JSON.stringify(args);
-  } catch {
-    argStr = String(args);
-  }
-  return `🔧 ${name} ${truncate(argStr, 200)}`;
 }
 
 function extractText(result: any): string {
