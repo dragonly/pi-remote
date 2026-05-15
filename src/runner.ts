@@ -242,7 +242,9 @@ export class ChatRunner {
   // --- helpers ---
   async sendText(text: string) {
     try {
-      await this.deps.channel.send(this.deps.chatId, { text }, this.replyTo ? { replyTo: this.replyTo } : undefined);
+      // Use markdown so code fences (```), inline code, etc. render in Feishu.
+      // Plain text is still rendered fine as markdown.
+      await this.deps.channel.send(this.deps.chatId, { markdown: text }, this.replyTo ? { replyTo: this.replyTo } : undefined);
     } catch (e) {
       logErr("send failed", e);
     }
