@@ -28,6 +28,8 @@ interface RunnerDeps {
 export class ChatRunner {
   private rpc: RpcClient | null = null;
   private cwd: string;
+  /** Public read-only accessor for the chat's working directory. */
+  get cwdPath(): string { return this.cwd; }
   private sessionDir: string;
   /** Persisted session file path (so resume after kill works). */
   private sessionPath: string | undefined;

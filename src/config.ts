@@ -13,6 +13,8 @@ export interface Config {
     verbose?: boolean;
     idleTimeoutMs?: number;
     piBin?: string;
+    /** If true, respond to every thread reply in groups (no @bot needed). */
+    respondToAllThreads?: boolean;
   };
 }
 

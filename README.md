@@ -42,7 +42,9 @@ npm start
 ## 用法
 
 - **单聊**：所有消息触发。
-- **群聊**：@bot 触发。
+- **群聊**：首次需 `@bot` 触发；之后该 thread 内的回复（无需再 @）也会被识别并继续对话。
+  - 已加入的 thread 会持久化到 `<chat-cwd>/.joined-threads.json`，重启后保留。
+  - 配置 `agent.respondToAllThreads = true` 后，群里任意 thread 内的消息都会触发（无需先被 @）。
 - **图片**：发图直接附加到下条 prompt。
 - **打断 / 改方向**：随时再发一条消息（自动作为 steer 插队）。
 
@@ -79,5 +81,4 @@ npm start
 ## TODO
 
 - [ ] tool call 用飞书 interactive card（折叠/可点开），目前是普通文本两条消息。
-- [ ] 群聊里 reply 到 bot 消息也触发（目前只走 mention）。
 - [ ] `auto_compaction` 状态让 bot 知晓避免误判 streaming 状态。
