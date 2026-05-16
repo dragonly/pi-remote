@@ -24,25 +24,35 @@ export class AgentPool {
 
   constructor(private channel: LarkChannel, private config: Config) {}
 
-  shouldRespond(msg: NormalizedMessage): boolean {
-    if (msg.chatType === "p2p") return true;
-    if (msg.mentionedBot) return true;
-    const root = msg.rootId ?? msg.threadId;
-    if (root) {
-      if (this.config.agent.respondToAllThreads) return true;
-      const set = this.joinedThreads.get(msg.chatId);
-      if (set?.has(root)) return true;
-    }
-    return false;
-  }
-
   async dispatch(msg: NormalizedMessage) {
-    if (!this.shouldRespond(msg)) return;
+    const trigger = this.computeTrigger(msg);
+    if (!trigger.respond) {
+      log(`[chat ${msg.chatId}] skip msgId=${msg.messageId} reason=${trigger.reason}`);
+      return;
+    }
+    log(`[chat ${msg.chatId}] dispatch msgId=${msg.messageId} reason=${trigger.reason}`);
     const runner = await this.getOrCreate(msg.chatId);
     // Remember the thread we just joined, so follow-ups (without @bot) are routed.
     const root = msg.rootId ?? msg.threadId ?? msg.messageId;
     this.rememberThread(msg.chatId, root, runner.cwdPath);
     await runner.handleMessage(msg);
+  }
+
+  private computeTrigger(msg: NormalizedMessage): { respond: boolean; reason: string } {
+    if (msg.chatType === "p2p") return { respond: true, reason: "p2p" };
+    if (msg.mentionedBot) return { respond: true, reason: "mentioned" };
+    const root = msg.rootId ?? msg.threadId;
+    if (root) {
+      if (this.config.agent.respondToAllThreads) return { respond: true, reason: "all-threads" };
+      const set = this.joinedThreads.get(msg.chatId);
+      if (set?.has(root)) return { respond: true, reason: "joined-thread" };
+      return { respond: false, reason: `unknown-thread root=${root}` };
+    }
+    return { respond: false, reason: "no-mention-no-thread" };
+  }
+
+  shouldRespond(msg: NormalizedMessage): boolean {
+    return this.computeTrigger(msg).respond;
   }
 
   private async getOrCreate(chatId: string): Promise<ChatRunner> {

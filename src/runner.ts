@@ -2,7 +2,7 @@ import path from "node:path";
 import fs from "node:fs";
 import type { LarkChannel, NormalizedMessage, MarkdownStreamController } from "@larksuiteoapi/node-sdk";
 import { RpcClient } from "./rpc-client.ts";
-import { chatDir, log, logErr } from "./util.ts";
+import { chatDir, log, logErr, slug } from "./util.ts";
 import type { Config } from "./config.ts";
 import { handleBotCommand } from "./commands.ts";
 import {
@@ -81,6 +81,7 @@ export class ChatRunner {
       sessionPath: this.sessionPath,
       model: this.deps.config.agent.defaultModel,
       thinking: this.deps.config.agent.defaultThinking,
+      logTag: `${slug(this.deps.chatName, "chat")}-${this.deps.chatId.slice(-6)}`,
     });
     rpc.on("event", (e) => this.onRpcEvent(e));
     rpc.on("exit", ({ code, signal, err }) => {
@@ -116,6 +117,7 @@ export class ChatRunner {
 
   // --- inbound (feishu → rpc) ---
   async handleMessage(msg: NormalizedMessage) {
+    log(`[chat ${this.deps.chatId}] handleMessage msgId=${msg.messageId} root=${msg.rootId ?? "-"} thread=${msg.threadId ?? "-"} text="${(msg.content || "").slice(0, 60)}"`);
     this.replyTo = msg.messageId;
     this.resetIdleTimer();
 
@@ -140,6 +142,7 @@ export class ChatRunner {
     const rpc = await this.ensureRpc();
     const images = this.pendingImages.splice(0);
     const cmdType = this.isStreaming ? "steer" : "prompt";
+    log(`[chat ${this.deps.chatId}] forwarding to pi as ${cmdType} (images=${images.length}, isStreaming=${this.isStreaming})`);
     try {
       const r = await rpc.send({
         type: cmdType,
@@ -156,6 +159,9 @@ export class ChatRunner {
 
   // --- outbound (rpc events → feishu) ---
   private onRpcEvent(e: any) {
+    if (this.verbose || e.type === "agent_start" || e.type === "agent_end" || e.type === "message_end") {
+      log(`[chat ${this.deps.chatId}] rpc event ${e.type}`);
+    }
     switch (e.type) {
       case "agent_start":
         this.isStreaming = true;
